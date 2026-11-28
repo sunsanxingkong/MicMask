@@ -60,8 +60,11 @@ class LiveRvc(private val open0: (String) -> Any?) {
 
     // 档位由选中的合成器决定：标准 LEN=35（每步 0.3 s）/ 省电 LEN=55（每步 0.5 s，延迟 +0.2 s，算力约省 40%）
     @Volatile var LEN = 35; private set
-    /** 高级 0.25s：仍用标准档合成器，每步只前进 25 帧，丢掉输出最前面 CUT 帧（输出与窗口末端对齐，丢的是最旧的部分） */
+    /** 高级 0.25s / 极速 0.2s：仍用标准档合成器，每步只前进 25 / 20 帧，丢掉输出最前面 CUT 帧（输出与窗口末端对齐，丢的是最旧的部分）。
+     *  步长越小，新声音越早被送去推理、结果越早出声，代价是每秒推理次数变多（0.25s 约 +20%，0.2s 约 +50%） */
     @Volatile var CUT = 0; private set
+    /** 各档位在标准档合成器（LEN=35）上的 CUT：3=高级 0.25s → 5，4=极速 0.2s → 10；其它档位 / 省电合成器不裁 */
+    private fun cutFor(t: Int, len: Int) = if (len == 35) when (t) { 3 -> 5; 4 -> 10; else -> 0 } else 0
     /** 每块实际用到的输出帧数 = 块长 + 交叉淡化 */
     val OUT get() = LEN - CUT
     val BLOCK get() = OUT - XF_FR
@@ -142,7 +145,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
     }
     // ---- 兼容模式：w-okada 导出的整段模型（feats/p_len/pitch/pitchf/sid → 模型采样率整段波形）
     /** 每块取最后 compatFrames 帧、重采样到 48k；手动标准档 35 帧，其余 55 帧（整段推理慢，留余量） */
-    private val compatFrames get() = if (tier == 1 || tier == 3) 35 else 55
+    private val compatFrames get() = if (tier == 1 || tier == 3 || tier == 4) 35 else 55
     private class Compat(val sr: Int, val hop: Int, val up: Int, val dn: Int, val h: FloatArray) {
         /** 多相 FIR 重采样 sr→48k（与 convert_rvc.py 同一设计：UP*24 抽头 Kaiser-sinc） */
         fun to48k(x: FloatArray): FloatArray {
@@ -194,7 +197,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
     @Volatile var semis: Int = 0
 
     // ---- 高级（实时变声页「高级」可调）
-    /** 0=自动（测速选）1=标准 2=省电 3=高级 0.25s（标准档模型每 0.25 s 推一次，只手动选） */
+    /** 0=自动（测速选，并按实测负载自动选 0.3/0.25/0.2s 步长）1=标准 2=省电 3=高级 0.25s 4=极速 0.2s（后两档用标准档模型更频繁地推，只手动选） */
     @Volatile var tier = 0
     /** 静音门限 dBFS：块响度低于它跳过推理 */
     @Volatile var gateDb = GATE_DB
@@ -276,7 +279,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
     /** 应用调参；返回 true 表示要重新加载模型才生效（档位/线程变了） */
     fun tune(t: Int, gate: Float, fth: Int, sth: Int): Boolean {
         gateDb = gate.coerceIn(-80f, GATE_MAX)
-        val nt = t.coerceIn(0, 3); val nf = fth.coerceIn(1, 8); val ns = sth.coerceIn(1, 8)
+        val nt = t.coerceIn(0, 4); val nf = fth.coerceIn(1, 8); val ns = sth.coerceIn(1, 8)
         val changed = nt != tier || nf != featThreads || ns != synThreads
         tier = nt; featThreads = nf; synThreads = ns
         return changed
@@ -452,7 +455,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
             }
             // 手动档位：只在对应块长里选，没有就退回全部
             val pool = when (tier) {
-                1, 3 -> cands.filter { it.blockMs <= 300 }   // blockMs 是毫秒（alpha33 起误写成帧数，标准档永远落空）
+                1, 3, 4 -> cands.filter { it.blockMs <= 300 }   // blockMs 是毫秒（alpha33 起误写成帧数，标准档永远落空）
                 2 -> cands.filter { it.blockMs > 300 }
                 else -> cands
             }.ifEmpty { if (tier != 0) L.w("live 本音色没有${if (tier == 2) "省电" else "标准"}档模型，改为自动"); cands }
@@ -476,8 +479,8 @@ class LiveRvc(private val open0: (String) -> Any?) {
         checkHubert()
         if (hubWant && !hubertNpu) runCatching { featMs = tryNpuHubert(featMs) }.onFailure { L.e("live NPU HuBERT 失败，留在 CPU", it) }
         LEN = runNetG(phFor(netG!!), pi, pf).size / UPP
-        CUT = if (tier == 3 && LEN == 35) 5 else 0
-        if (tier == 3 && CUT == 0) L.w("live 高级 0.25s 需要标准档（0.3 s）合成器，当前块长 ${(LEN - XF_FR) * 10}ms，按原块长运行")
+        CUT = cutFor(tier, LEN)
+        if (tier in 3..4 && CUT == 0) L.w("live ${if (tier == 4) "极速 0.2s" else "高级 0.25s"} 需要标准档（0.3 s）合成器，当前块长 ${(LEN - XF_FR) * 10}ms，按原块长运行")
         // 声码器：ORT 前半图 + 原生 NEON fp16 / 骁龙 NPU 跑 dec（失败或不划算就留在 ORT 整图）
         var synMs = pick.ms
         var vocNote = ""
@@ -509,7 +512,14 @@ class LiveRvc(private val open0: (String) -> Any?) {
             val old = f.takeIf { it.exists() }?.readText()?.split("\n").orEmpty().chunked(4).filter { it.size == 4 && it[0] != key }
             f.writeText((listOf(listOf(key, pick.name, "${pick.ms}", "$LEN")) + old).take(16).flatten().joinToString("\n"))
         }
-        val tier = if (BLOCK <= 25) "高级" else if (BLOCK <= 30) "标准" else "省电"
+        // 自动档：负载够低就主动缩短步长（每步仍跑完整窗口推理，步长越短每秒跑的次数越多）。
+        // 用声码器选定后的最终 synMs 判：串行看两段之和、并行看较慢一段，占步长预算 ≤75% 才缩。
+        if (tier == 0 && LEN == 35 && CUT == 0) {
+            val loadMs = if (serial) synMs + featMs else maxOf(synMs, featMs)
+            val autoCut = when { loadMs <= 150 -> 10; loadMs <= 187 -> 5; else -> 0 }
+            if (autoCut > 0) { CUT = autoCut; L.i("live 自动档：单步负载 ${loadMs}ms 够低，步长缩到 ${BLOCK * 10}ms（每秒推理次数增加，跟不上会自动退回）") }
+        }
+        val tier = if (BLOCK <= 20) "极速" else if (BLOCK <= 25) "高级" else if (BLOCK <= 30) "标准" else "省电"
         benchSummary = (if (compatOf(netG!!) != null) "兼容模式·" else "") + "${tier}档：每步 ${BLOCK * 10}ms · 特征 ${featMs}ms · 合成 ${synMs}ms · 负载 ${"%.0f".format((if (serial) synMs + featMs else maxOf(synMs, featMs)) * 100.0 / (BLOCK * 10))}%${if (serial) " · 串行" else ""}$vocNote"
         L.i("live 选用 ${pick.name} → $benchSummary")
         benchCfg = "${best?.first?.kind ?: "ORT"};${if (hubertNpu) 1 else 0}"
@@ -527,7 +537,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
 
     /** 丢块或 shell 输出断流时调用 */
     fun noteTrouble(src: String) {
-        if (!running || shifting || BLOCK > 30 || tier == 1 || (tier == 3 && CUT == 0)) return  // 手动选了标准档就不自动降；高级只退回标准
+        if (!running || shifting || BLOCK > 30 || tier == 1 || (tier in 3..4 && CUT == 0)) return  // 手动选了标准档就不自动降；高级/极速先逐级退步长，退完不再自动降
         val now = System.nanoTime()
         if (now - startT < 5_000_000_000L) return           // 刚开始的预缓冲抖动不算
         val n = synchronized(trouble) {
@@ -538,14 +548,15 @@ class LiveRvc(private val open0: (String) -> Any?) {
         if (n >= 3) { synchronized(trouble) { trouble.clear() }; if (CUT > 0) upBlock(src) else downshift(src) }
     }
 
-    /** 高级 0.25s 跟不上：在合成线程里把 CUT 清零，回到标准 0.3s（本次运行有效） */
+    /** 高级 0.25s / 极速 0.2s / 自动缩步长跟不上：逐级退步长（0.2s → 0.25s → 0.3s），每级在合成线程里改 CUT（本次运行有效） */
     private fun upBlock(src: String) {
         shifting = true
-        L.w("live 高级 0.25s：10s 内断流/丢块 ≥3 次（最近：$src）→ 退回标准 0.3s")
+        val nc = if (CUT > 5) 5 else 0
+        L.w("live 短步长：10s 内断流/丢块 ≥3 次（最近：$src）→ 步长退一级到 ${(LEN - nc - XF_FR) * 10}ms")
         synExec.execute {
-            CUT = 0
-            benchSummary = "标准档(高级跟不上自动退回)：每步 ${BLOCK * 10}ms"
-            L.i("live 已退回标准档，每步 ${BLOCK * 10}ms（本次运行有效，下次开始仍按高级 0.25s）")
+            CUT = nc
+            benchSummary = "${if (BLOCK <= 25) "高级" else "标准"}档(短步长跟不上自动退回)：每步 ${BLOCK * 10}ms"
+            L.i("live 已退步长，每步 ${BLOCK * 10}ms（本次运行有效，下次开始仍按设置档位）")
             onConfig?.invoke(BLOCK * 10)
             shifting = false
         }
@@ -618,8 +629,9 @@ class LiveRvc(private val open0: (String) -> Any?) {
         if (running) return
         running = true
         startT = System.nanoTime(); synchronized(trouble) { trouble.clear() }
-        // 上次运行高级 0.25s 跟不上退回了标准：重新开始时恢复
-        if (tier == 3 && LEN == 35 && CUT == 0 && netG != null) { CUT = 5; L.i("live 高级 0.25s：恢复每步 ${BLOCK * 10}ms"); onConfig?.invoke(BLOCK * 10) }
+        // 上次运行短步长跟不上退回了大步长：重新开始时按档位恢复（含自动档在 load 里选定的步长不走这里，load 后 CUT 已定）
+        val wantCut = cutFor(tier, LEN)
+        if (wantCut > 0 && CUT != wantCut && netG != null) { CUT = wantCut; L.i("live 短步长：恢复每步 ${BLOCK * 10}ms"); onConfig?.invoke(BLOCK * 10) }
         java.util.Arrays.fill(history, 0f); fresh = 0; sinceSub = 0; dnFresh = true; tgIn.reset(); tgOut.reset(); prevTail = null; dropped = 0; gated = 0; blkSeq = 0; synchronized(this) { wFeat.clear(); wSyn.clear(); wLag.clear(); nBlocks = 0; nOver = 0 }
         spk.reset(); focus?.reset()
         synExec.execute { outGain = 1f; hint.reset() }
@@ -736,7 +748,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
                     val os = netG; val ov = voc
                     netG = ns; voc = null; curName = pick; noB50Logged = false
                     val blk0 = BLOCK
-                    LEN = nl; CUT = if (tier == 3 && nl == 35) 5 else 0
+                    LEN = nl; CUT = cutFor(tier, nl)
                     startT = System.nanoTime(); synchronized(trouble) { trouble.clear() }
                     if (BLOCK != blk0) onConfig?.invoke(BLOCK * 10)
                     if (st.compareAndSet(0, 1)) { oldS = os; oldV = ov } else { runCatching { ov?.close() }; runCatching { os?.close() } }
@@ -853,7 +865,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
                 if (pumpStatT != 0L) L.m("live 拉取/5s 次数=$pulls 样本=${pullSamples * 1000 / SR}ms 最大间隔=${pullGapMax}ms 在途=${inflight.get()}")
                 pumpStatT = tp; pulls = 0; pullSamples = 0; pullGapMax = 0
             }
-            if (raw.isEmpty()) { try { Thread.sleep(15) } catch (_: InterruptedException) { return }; continue }
+            if (raw.isEmpty()) { try { Thread.sleep(5) } catch (_: InterruptedException) { return }; continue }
             if (got.isEmpty()) continue   // 聚焦：样本还在处理线程 / Alkove 的 16 ms 跳里
             // 滚动进历史窗
             val n = got.size
@@ -1133,10 +1145,28 @@ class LiveRvc(private val open0: (String) -> Any?) {
         return nf
     }
 
+    // ORT 输入张量复用直接内存（按线程 + 容量分桶）：以前每块 FloatBuffer.wrap(堆) 新建张量，ORT 每块多一次整窗拷贝。
+    // 同一 run 调用里同时存活的张量容量互不相同（phone 76800/25600、pitchf 100、hubert 输入 16320），按容量分桶不会互相覆盖；
+    // 跨调用是串行复用（上一张量已在 .use 里关闭并跑完 run 才轮到下一次）。
+    private val dFloats = ThreadLocal<HashMap<Int, FloatBuffer>>()
+    private val dLongs = ThreadLocal<HashMap<Int, LongBuffer>>()
+    private fun ftensor(arr: FloatArray, shape: LongArray): OnnxTensor {
+        val m = dFloats.get() ?: HashMap<Int, FloatBuffer>().also { dFloats.set(it) }
+        val b = m.getOrPut(arr.size) { java.nio.ByteBuffer.allocateDirect(arr.size * 4).order(java.nio.ByteOrder.nativeOrder()).asFloatBuffer() }
+        b.clear(); b.put(arr); b.flip()
+        return OnnxTensor.createTensor(env, b, shape)
+    }
+    private fun ltensor(arr: LongArray, shape: LongArray): OnnxTensor {
+        val m = dLongs.get() ?: HashMap<Int, LongBuffer>().also { dLongs.set(it) }
+        val b = m.getOrPut(arr.size) { java.nio.ByteBuffer.allocateDirect(arr.size * 8).order(java.nio.ByteOrder.nativeOrder()).asLongBuffer() }
+        b.clear(); b.put(arr); b.flip()
+        return OnnxTensor.createTensor(env, b, shape)
+    }
+
     private fun runHubert(x: FloatArray): Array<FloatArray> {
         val s = hubert!!
         val name = s.inputInfo.keys.first()
-        OnnxTensor.createTensor(env, FloatBuffer.wrap(x), longArrayOf(1, x.size.toLong())).use { tin ->
+        ftensor(x, longArrayOf(1, x.size.toLong())).use { tin ->
             val want = featOut().takeIf { it in s.outputNames } ?: s.outputNames.first()
             s.run(mapOf(name to tin), setOf(want)).use { res ->
                 val o = res.get(0) as OnnxTensor
@@ -1155,7 +1185,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
         val (flat, total) = Rmvpe.padMel(mel)
         val s = rmvpe!!
         val name = s.inputInfo.keys.first()
-        OnnxTensor.createTensor(env, FloatBuffer.wrap(flat), longArrayOf(1, nMels.toLong(), total.toLong())).use { tin ->
+        ftensor(flat, longArrayOf(1, nMels.toLong(), total.toLong())).use { tin ->
             s.run(mapOf(name to tin)).use { res ->
                 val o = res.get(0) as OnnxTensor
                 val d = (o.info as TensorInfo).shape[2].toInt()
@@ -1181,9 +1211,9 @@ class LiveRvc(private val open0: (String) -> Any?) {
     }
 
     private fun runOrt(s: OrtSession, phone: FloatArray, pitch: LongArray, pitchf: FloatArray): FloatArray {
-        OnnxTensor.createTensor(env, FloatBuffer.wrap(phone), longArrayOf(1, T.toLong(), (phone.size / T).toLong())).use { a ->
-            OnnxTensor.createTensor(env, LongBuffer.wrap(pitch), longArrayOf(1, T.toLong())).use { b ->
-                OnnxTensor.createTensor(env, FloatBuffer.wrap(pitchf), longArrayOf(1, T.toLong())).use { c ->
+        ftensor(phone, longArrayOf(1, T.toLong(), (phone.size / T).toLong())).use { a ->
+            ltensor(pitch, longArrayOf(1, T.toLong())).use { b ->
+                ftensor(pitchf, longArrayOf(1, T.toLong())).use { c ->
                     s.run(withPh0(env, s, mapOf("phone" to a, "pitch" to b, "pitchf" to c), ph0Now)).use { res ->
                         val o = res.get(0) as OnnxTensor
                         val fb = o.floatBuffer; val y = FloatArray(fb.remaining()); fb.get(y)
@@ -1197,9 +1227,9 @@ class LiveRvc(private val open0: (String) -> Any?) {
     private data class PreOut(val z: FloatArray, val zl: Int, val har: FloatArray, val cond: FloatArray?)
 
     private fun preRun(v: VocPath, phone: FloatArray, pitch: LongArray, pitchf: FloatArray): PreOut {
-        OnnxTensor.createTensor(env, FloatBuffer.wrap(phone), longArrayOf(1, T.toLong(), (phone.size / T).toLong())).use { a ->
-            OnnxTensor.createTensor(env, LongBuffer.wrap(pitch), longArrayOf(1, T.toLong())).use { b ->
-                OnnxTensor.createTensor(env, FloatBuffer.wrap(pitchf), longArrayOf(1, T.toLong())).use { c ->
+        ftensor(phone, longArrayOf(1, T.toLong(), (phone.size / T).toLong())).use { a ->
+            ltensor(pitch, longArrayOf(1, T.toLong())).use { b ->
+                ftensor(pitchf, longArrayOf(1, T.toLong())).use { c ->
                     v.pre.run(withPh0(env, v.pre, mapOf("phone" to a, "pitch" to b, "pitchf" to c), ph0Now)).use { res ->
                         fun get(n: String): OnnxTensor = res.get(n).orElseThrow { IllegalStateException("前半图缺输出 $n") } as OnnxTensor
                         val zt = get(v.split.z); val zl = (zt.info as TensorInfo).shape[2].toInt()

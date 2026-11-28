@@ -225,7 +225,7 @@ data class UiState(
     /** 输出音量增益 dB（实时变声），AI / 普通各一份 */
     val aiGain: Float = 0f,
     val pitchGain: Float = 0f,
-    /** AI 实时高级：档位 0 自动/1 标准/2 省电、静音门限 dB、特征/合成线程 */
+    /** AI 实时高级：档位 0 自动/1 标准/2 省电/3 高级0.25s/4 极速0.2s、静音门限 dB、特征/合成线程 */
     val aiTier: Int = 0,
     val aiGate: Float = LiveRvc.GATE_DB,
     val aiFeatTh: Int = 3,

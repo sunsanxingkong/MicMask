@@ -1062,7 +1062,7 @@ class InjectorService : Binder {
         engine?.let { it.rmsFollow = tuneRms; it.formant = tuneFormant; it.phaseLock = tunePl; it.denoiseIn = tuneDnIn; it.denoiseOut = tuneDnOut }
         slog('I', "音色参数：响度跟随=$tuneRms 共振峰=$tuneFormant 相位锁定=$tunePl 输入降噪=$tuneDnIn 输出降噪=$tuneDnOut")
         engine?.pinBig = tunePin; engine?.indexRate = tuneIdx
-        slog('I', "高级参数：档位=${listOf("自动", "标准", "省电", "高级0.25s").getOrElse(tuneTier) { "?" }} 静音门限=${tuneGate}dB 线程=$tuneFeat/$tuneSyn 绑大核=$tunePin 检索=$tuneIdx 声码器=${listOf("自动", "ORT", "NEON fp16", "NPU").getOrElse(tuneVoc) { "?" }}")
+        slog('I', "高级参数：档位=${listOf("自动", "标准", "省电", "高级0.25s", "极速0.2s").getOrElse(tuneTier) { "?" }} 静音门限=${tuneGate}dB 线程=$tuneFeat/$tuneSyn 绑大核=$tunePin 检索=$tuneIdx 声码器=${listOf("自动", "ORT", "NEON fp16", "NPU").getOrElse(tuneVoc) { "?" }}")
         val vocChanged = engine?.setVocoder(tuneVoc) ?: false
         return (engine?.tune(tuneTier, tuneGate, tuneFeat, tuneSyn) ?: false) || vocChanged || plChanged
     }
@@ -1078,7 +1078,12 @@ class InjectorService : Binder {
             it.focus = focus
             it.hintCtx = { shellCtx }
             it.qnnDirProvider = { if (inApp) com.taocrypt.micmask.QnnPack.shellDir(ctx?.packageName, MODEL_DIR) else com.taocrypt.micmask.QnnPack.shellDir(ctx?.packageName) }
-            it.onConfig = { blockMs -> tierPrimeMs = blockMs + 80; livePrimeMs = tierPrimeMs; slog('I', "预缓冲跟随档位 → ${livePrimeMs}ms") }
+            it.onConfig = { blockMs ->
+                primeCapMs = blockMs + 80
+                primeFloorMs = (blockMs / 2).coerceIn(110, 260)
+                tierPrimeMs = primeFloorMs; livePrimeMs = primeFloorMs
+                slog('I', "预缓冲跟随档位 → ${livePrimeMs}ms（自适应 ${primeFloorMs}~${primeCapMs}ms：断流自动加、稳定自动减）")
+            }
             engine = it
         }
     }
@@ -1173,8 +1178,13 @@ class InjectorService : Binder {
     private var ns: android.media.audiofx.NoiseSuppressor? = null
     @Volatile private var liveExternal = false
     @Volatile private var livePrimeMs = 100
-    /** 引擎定档后的预缓冲；第二次开始实时变声时引擎已在，不会再回调 onConfig，要沿用它（1.23 日志：退回 380ms 后连续断流） */
+    /** 引擎定档后的预缓冲下限；第二次开始实时变声时引擎已在，不会再回调 onConfig，要沿用它（1.23 日志：退回 380ms 后连续断流）。
+     *  低延迟改造：预缓冲不再固定为「块长+80」（标准档 380ms 全部是纯等待）。输出是整块整块到达、目标应用匀速读，
+     *  稳态只需要覆盖「下一块到达时刻的抖动」，下限取块长一半（标准 150ms / 极速 110ms / 省电 250ms）；
+     *  断流时逐级 +40ms 加到上限（旧口径 块长+80），连续稳定 30s 再逐级减回下限。 */
     @Volatile private var tierPrimeMs = 0
+    @Volatile private var primeCapMs = 380
+    @Volatile private var primeFloorMs = 150
     private val micRing = ShortRing(SR * 3)
     private val outRing = ShortRing(SR * 3)
     /** 传音接收模式：outRing 里是远端音频（App 经 TX_LIVE_PUSH 逐包推入），积压裁剪改用更紧的阈值做漂移校正 */
@@ -1686,6 +1696,7 @@ class InjectorService : Binder {
             // 输出积压裁剪（alpha.9）：当前 1 s 窗口内 / 上一个完整窗口的输出缓冲最小值（-1 = 还没有完整窗口）
             var trimWinMin = Int.MAX_VALUE; var trimLastMin = -1; var trimWinT = System.nanoTime()
             var primed = false
+            var primeCleanSince = System.nanoTime()   // 预缓冲自适应：上次断流（或上次调整）的时刻
             // 外部模式先攒够再开始放：App 每 300 ms 推一整块，缓冲必须 > 一块，否则每块之间都会断
             var prime = SR * livePrimeMs / 1000
             slog('I', "LIVE 外部模式=${liveExternal} 预缓冲=${livePrimeMs}ms")
@@ -1983,7 +1994,17 @@ class InjectorService : Binder {
                     if (!primed && outRing.size() >= prime) { primed = true; fadeInNext = true }
                     var k = if (primed) outRing.read(ext, 0, hop) else 0
                     val ob = outRing.size(); obMin = minOf(obMin, ob); obMax = maxOf(obMax, ob)
-                    if (primed && k < hop) { underruns++; primed = false; slog('W', "断流#$underruns：输出缓冲只剩 ${k * 1000 / SR}ms"); engine?.takeIf { engineState == "运行" }?.noteTrouble("断流") }
+                    if (primed && k < hop) {
+                        underruns++; primed = false; primeCleanSince = nowRd
+                        // 先加预缓冲吸收抖动；加到上限还断流，才是推理跟不上，交给引擎退步长/降档
+                        if (!linkRx && livePrimeMs < primeCapMs) { livePrimeMs = minOf(primeCapMs, livePrimeMs + 40); prime = SR * livePrimeMs / 1000; slog('W', "断流#$underruns：输出缓冲只剩 ${k * 1000 / SR}ms，预缓冲自适应 → ${livePrimeMs}ms") }
+                        else { slog('W', "断流#$underruns：输出缓冲只剩 ${k * 1000 / SR}ms"); engine?.takeIf { engineState == "运行" }?.noteTrouble("断流") }
+                    }
+                    // 连续稳定 30 s：预缓冲逐级减回下限，把延迟还回去
+                    if (!linkRx && livePrimeMs > primeFloorMs && nowRd - primeCleanSince > 30_000_000_000L) {
+                        livePrimeMs = maxOf(primeFloorMs, livePrimeMs - 20); prime = SR * livePrimeMs / 1000; primeCleanSince = nowRd
+                        slog('I', "预缓冲自适应（稳定）→ ${livePrimeMs}ms")
+                    }
                     // 积压超过「预缓冲 + 一块」就丢旧的回到预缓冲：启动时的积压不会一直挂着变成延迟（1.13 实测稳定在 0.7~1 s）
                     // alpha104：只在积压超 1 s 且最近 0.5 s 输出没有人声时才裁，裁掉的是静音而不是半句话
                     // alpha.6：阈值从「预缓冲 + 1 s」降到「预缓冲 + 一块」（至少 250 ms）。OnePlus 0.5 s 档 outBuf 长期 600–1150 ms，一直没到 1580 ms，多挂约半秒
